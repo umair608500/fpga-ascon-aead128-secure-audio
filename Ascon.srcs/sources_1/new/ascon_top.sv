@@ -77,7 +77,6 @@ module ascon_top (
     .ready     (perm_ready)
   );
 
-  // Output assignments
   assign ready     = (state == ST_IDLE);
   assign tag_out   = {s[3] ^ key_0, s[4] ^ key_1};
   assign tag_valid = (state == ST_DONE);
@@ -132,32 +131,60 @@ module ascon_top (
           end
         end
 
+        // *************** START CHANGE 1 ***************
         ST_AD_WORD0: begin
           if (data_valid && data_is_ad) begin
-            data_ready <= 1'b0;
+            if (data_last && data_bytes == 4'd0) begin
+              s[4]       <= s[4] ^ 64'h8000_0000_0000_0000;
+              data_ready <= 1'b1;
+              state      <= ST_PT_WORD0;
+            end else begin
+              data_ready <= 1'b0;
+
+              if (data_last) begin
+                if (data_bytes < 4'd8) begin
+                  s[0]             <= s[0] ^ padded_word;
+                  ad_boundary_mode <= 2'd1;
+                  state            <= ST_AD_START;
+                end else begin
+                  s[0]             <= s[0] ^ data_in;
+                  s[1]             <= s[1] ^ 64'h0000_0000_0000_0001;
+                  ad_boundary_mode <= 2'd1;
+                  state            <= ST_AD_START;
+                end
+              end else begin
+                s[0]       <= s[0] ^ data_in;
+                data_ready <= 1'b1;
+                state      <= ST_AD_WORD1;
+              end
+            end
+          end else if (data_valid && !data_is_ad) begin
+            s[4]         <= s[4] ^ 64'h8000_0000_0000_0000;
+            data_ready   <= 1'b0;
+            cipher_out   <= s[0] ^ data_in;
+            cipher_valid <= !(data_last && data_bytes == 4'd0);
 
             if (data_last) begin
               if (data_bytes < 4'd8) begin
-                s[0]             <= s[0] ^ padded_word;
-                ad_boundary_mode <= 2'd1; // Partial final
-                state            <= ST_AD_START;
+                s[0]  <= s[0] ^ padded_word;
+                s[2]  <= s[2] ^ key_0;
+                s[3]  <= s[3] ^ key_1;
+                state <= ST_FINAL_START;
               end else begin
-                s[0]             <= s[0] ^ data_in;
-                s[1]             <= s[1] ^ 64'h0000_0000_0000_0001;
-                ad_boundary_mode <= 2'd1; // Partial final
-                state            <= ST_AD_START;
+                s[0]  <= s[0] ^ data_in;
+                s[1]  <= s[1] ^ 64'h0000_0000_0000_0001;
+                s[2]  <= s[2] ^ key_0;
+                s[3]  <= s[3] ^ key_1;
+                state <= ST_FINAL_START;
               end
             end else begin
               s[0]       <= s[0] ^ data_in;
               data_ready <= 1'b1;
-              state      <= ST_AD_WORD1;
+              state      <= ST_PT_WORD1;
             end
-          end else if (data_valid && !data_is_ad) begin
-            s[4]       <= s[4] ^ 64'h8000_0000_0000_0000;
-            data_ready <= 1'b1;
-            state      <= ST_PT_WORD0;
           end
         end
+        // *************** END CHANGE 1 ***************
 
         ST_AD_WORD1: begin
           if (data_valid && data_is_ad) begin
@@ -183,7 +210,7 @@ module ascon_top (
 
         ST_AD_START: begin
           perm_start  <= 1'b1;
-          perm_is_p12 <= 1'b0; // 8 rounds
+          perm_is_p12 <= 1'b0;
           state       <= ST_AD_PERM;
         end
 
@@ -211,9 +238,9 @@ module ascon_top (
         end
 
         ST_AD_EXTRA_PAD: begin
-          s[0]        <= s[0] ^ 64'h0000_0000_0000_0001; 
-          perm_start  <= 1'b1;
-          perm_is_p12 <= 1'b0; // 8 rounds
+          s[0]             <= s[0] ^ 64'h0000_0000_0000_0001; 
+          perm_start       <= 1'b1;
+          perm_is_p12      <= 1'b0;
           ad_boundary_mode <= 2'd1;
           state            <= ST_AD_PERM;
         end
@@ -222,7 +249,9 @@ module ascon_top (
           if (data_valid && !data_is_ad) begin
             data_ready   <= 1'b0;
             cipher_out   <= s[0] ^ data_in;
-            cipher_valid <= 1'b1;
+            // *************** START CHANGE 2 ***************
+            cipher_valid <= !(data_last && data_bytes == 4'd0);
+            // *************** END CHANGE 2 ***************
 
             if (data_last) begin
               if (data_bytes < 4'd8) begin
@@ -272,7 +301,7 @@ module ascon_top (
 
         ST_PT_START: begin
           perm_start  <= 1'b1;
-          perm_is_p12 <= 1'b0; // 8 rounds
+          perm_is_p12 <= 1'b0;
           state       <= ST_PT_PERM;
         end
 
@@ -298,7 +327,7 @@ module ascon_top (
 
         ST_FINAL_START: begin
           perm_start  <= 1'b1;
-          perm_is_p12 <= 1'b1; // 12 rounds
+          perm_is_p12 <= 1'b1;
           state       <= ST_FINAL_RUN;
         end
 
