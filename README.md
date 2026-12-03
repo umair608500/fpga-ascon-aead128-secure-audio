@@ -13,11 +13,11 @@ point-to-point encrypted voice link between two **Zybo Z7-10** boards (capture �
 Ethernet → verify/decrypt → playback), with **ML-KEM** (NIST FIPS 203) key exchange planned as a
 later phase.
 
-> **Current state:** the encryption core implements the Ascon-AEAD128 configuration (64-bit rate,
-> p6 data rounds, p12 init/final) and passes the **full official NIST LWC known-answer set
-> (1,089 vectors)** in XSim. Synthesis is complete for the current revision; implementation
-> results below are from the prior revision and are being re-reported. Decryption, the audio
-> codec interface, Ethernet and ML-KEM are not yet implemented.
+> **Current state:** the encryption core implements the **NIST SP 800-232 Ascon-AEAD128**
+> configuration (128-bit rate, p8 data rounds, p12 init/final, little-endian) and passes the
+> **full official known-answer set (1,089 vectors)** in XSim. Synthesis is complete for the
+> current revision; implementation results below are from the prior revision and are being
+> re-reported. Decryption, the audio codec interface, Ethernet and ML-KEM are not yet implemented.
 
 ---
 
@@ -26,7 +26,7 @@ later phase.
 1. [Overview](#1-overview)
 2. [Why Ascon?](#2-why-ascon)
 3. [System Architecture](#3-system-architecture)
-4. [Cipher Parameters (Ascon-AEAD128)](#4-cipher-parameters-ascon-aead128)
+4. [Cipher Parameters (NIST SP 800-232 Ascon-AEAD128)](#4-cipher-parameters-nist-sp-800-232-ascon-aead128)
 5. [RTL Architecture](#5-rtl-architecture)
 6. [Module Descriptions](#6-module-descriptions)
 7. [Top-Level Interface and Usage](#7-top-level-interface-and-usage)
@@ -110,31 +110,39 @@ KAT regression.
 
 ---
 
-## 4. Cipher Parameters (Ascon-AEAD128)
+## 4. Cipher Parameters (NIST SP 800-232 Ascon-AEAD128)
 
-The core implements the NIST SP 800-232 **Ascon-AEAD128** configuration:
+The core implements the **NIST SP 800-232 Ascon-AEAD128** algorithm, which is based on the
+ASCON-128a construction (128-bit rate). Per the standard: *"the rate and capacity of
+Ascon-AEAD128 are 128 and 192 bits, respectively."*
 
 | Parameter | Value |
 |---|---|
-| State size | 320 bits (five 64-bit words `s[0]`…`s[4]`) |
+| State size | 320 bits (five 64-bit words `S0`…`S4`) |
 | Key / Nonce / Tag | 128 bits each |
-| Rate / Capacity | 64 bits / 256 bits (one 64-bit word per permutation) |
-| Init / finalisation | 12-round permutation (p12) |
-| Data processing | 6-round permutation (p6) |
-| IV constant | `64'h80400c0600000000` |
+| Rate / Capacity | 128 bits / 192 bits (two 64-bit words per permutation) |
+| Init / finalisation | 12-round permutation (Ascon-p[12]) |
+| Data processing | 8-round permutation (Ascon-p[8]) |
+| IV constant | `64'h00001000808c0001` (Appendix B: v=1, a=12, b=8, t=128, r/8=16) |
+| Byte order | Little-endian (Appendix A) |
 
 **Operation phases (as implemented in `ascon_top`):**
 
-1. **Initialisation:** load IV, key, nonce; run p12; XOR key into the state.
-2. **Associated data:** absorb 64-bit blocks with p6 between blocks; pad the final partial word
-   and apply the domain-separation bit at the AD/PT boundary.
-3. **Plaintext:** XOR each 64-bit word with the rate portion of the state to produce ciphertext,
-   p6 between full blocks.
-4. **Finalisation:** XOR key into the state, run p12, output the 128-bit tag.
+1. **Initialisation:** `S ← IV ‖ K ‖ N`; run Ascon-p[12]; XOR key into the last 128 bits
+   (`S3, S4`).
+2. **Associated data:** absorb 128-bit blocks (as two 64-bit words `S0, S1`) with Ascon-p[8]
+   between blocks; pad the final partial block; apply the domain-separation bit
+   `S4 ^= 0x8000000000000000` at the AD/PT boundary.
+3. **Plaintext:** XOR each 128-bit block with the rate (`S0, S1`) to produce ciphertext,
+   Ascon-p[8] between full blocks; pad the final partial block.
+4. **Finalisation:** XOR key into `S2, S3`; run Ascon-p[12]; output tag `T = S[192:319] ⊕ K`
+   (i.e. from `S3, S4`).
 
-Each permutation round = round-constant addition + 5-bit substitution (byte-serial) + linear
-diffusion (per-word rotate/XOR). Word byte order is big-endian throughout, matching the
-specification's rotation constants.
+Each permutation round = round-constant addition (`S2 ^= c_i`) + 5-bit substitution (byte-serial
+across the five words) + linear diffusion (per-word rotate/XOR). The rotation constants
+(19/28, 61/39, 1/6, 10/17, 7/41) are applied to the 64-bit integer word representation exactly
+as in SP 800-232 §3.4; little-endian byte order is handled in the padder and absorption path,
+not by reordering the rotations.
 
 ---
 
@@ -165,10 +173,10 @@ via `start`/`done`; the permutation keeps a working copy of the state during a r
 | Module | File | Function |
 |---|---|---|
 | `ascon_top` | `Ascon.srcs/sources_1/new/ascon_top.sv` | AEAD controller: 320-bit state, phase sequencing, I/O handshakes |
-| `ascon_permutation` | `Ascon.srcs/sources_1/new/ascon_permutation.sv` | Serial iterative round engine; round constant, byte-serial S-box, linear layer; p12/p6 schedules |
+| `ascon_permutation` | `Ascon.srcs/sources_1/new/ascon_permutation.sv` | Serial iterative round engine; round constant, byte-serial S-box, linear layer; p12/p8 schedules |
 | `ascon_pS` | `Ascon.srcs/sources_1/new/ascon_pS.sv` | Combinational 5-bit S-box on one byte-slice across the five words |
 | `ascon_pL` | `Ascon.srcs/sources_1/new/ascon_pL.sv` | Combinational linear diffusion (rotation pairs 19/28, 61/39, 1/6, 10/17, 7/41) |
-| `ascon_padder` | `Ascon.srcs/sources_1/new/ascon_padder.sv` | Formats a partial final 64-bit word (0–8 valid bytes) with the padding byte |
+| `ascon_padder` | `Ascon.srcs/sources_1/new/ascon_padder.sv` | Little-endian partial-word padding: `y = x ⊕ (1 ≪ 8n)` per SP 800-232 App. A.2 |
 
 ---
 
@@ -185,7 +193,7 @@ via `start`/`done`; the permutation keeps a working copy of the state during a r
 | `done` | out | 1 | Pulses when tag available |
 | `key_0`, `key_1` | in | 64 each | 128-bit key (stable until `done`) |
 | `nonce_0`, `nonce_1` | in | 64 each | 128-bit nonce |
-| `data_in` | in | 64 | AD or plaintext word (one rate block) |
+| `data_in` | in | 64 | One 64-bit half of a 128-bit rate block |
 | `data_bytes` | in | 4 | Valid bytes in `data_in` (last word) |
 | `data_valid` | in | 1 | `data_in` valid |
 | `data_is_ad` | in | 1 | 1 = associated data, 0 = plaintext |
@@ -201,7 +209,8 @@ There is **no decrypt port** in the current RTL; encryption only.
 ### Typical encryption sequence
 
 1. Apply `key_*`, `nonce_*`; pulse `start` while `ready` high.
-2. Send AD words (`data_is_ad=1`, `data_last` on final); skip AD if none.
+2. Send AD words (`data_is_ad=1`, two 64-bit words per 128-bit block, `data_last` on final);
+   skip AD if none.
 3. Send plaintext words (`data_is_ad=0`), setting `data_last`/`data_bytes` on the final word.
 4. Collect `cipher_out` on `cipher_valid`.
 5. Read `tag_out` on `tag_valid`/`done`.
@@ -210,32 +219,38 @@ There is **no decrypt port** in the current RTL; encryption only.
 
 ## 8. Finite State Machines
 
-### Top-level controller (`ascon_top`, rate-64 control flow)
+### Top-level controller (`ascon_top`, rate-128 control flow)
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
     IDLE --> INIT_START: start
     INIT_START --> INIT_RUN: launch p12
-    INIT_RUN --> AD_WORD: perm done, XOR key
-    AD_WORD --> AD_START: last AD word (pad if partial)
-    AD_WORD --> AD_PERM: full AD block
-    AD_PERM --> AD_WORD: more AD
-    AD_PERM --> PT_WORD: AD finished (domain sep)
-    AD_START --> AD_PERM: launch p6
-    AD_WORD --> PT_WORD: no AD
-    PT_WORD --> PT_START: last PT word (pad if partial)
-    PT_WORD --> PT_PERM: full PT block
-    PT_PERM --> PT_WORD: more plaintext
-    PT_PERM --> FINAL_START: extra pad block done
-    PT_START --> FINAL_START: launch p12
-    FINAL_START --> FINAL_RUN: perm running
+    INIT_RUN --> AD_WORD0: perm done, XOR key into S3,S4
+    AD_WORD0 --> AD_WORD1: AD word, not last
+    AD_WORD0 --> AD_START: AD word, last (pad if partial)
+    AD_WORD0 --> PT_WORD0: no AD, plaintext first
+    AD_WORD1 --> AD_START: second AD word
+    AD_START --> AD_PERM: launch p8
+    AD_PERM --> AD_WORD0: more AD
+    AD_PERM --> AD_EXTRA_PAD: full final AD block
+    AD_EXTRA_PAD --> AD_PERM: padding block
+    AD_PERM --> PT_WORD0: AD finished (domain sep)
+    PT_WORD0 --> PT_WORD1: word, not last
+    PT_WORD0 --> FINAL_START: last word (pad if partial)
+    PT_WORD1 --> PT_START: word
+    PT_WORD1 --> FINAL_START: last partial word
+    PT_START --> PT_PERM: launch p8
+    PT_PERM --> PT_WORD0: more plaintext
+    PT_PERM --> PT_EXTRA_PAD: full final block
+    PT_EXTRA_PAD --> FINAL_START: XOR key into S2,S3
+    FINAL_START --> FINAL_RUN: launch p12
     FINAL_RUN --> DONE: perm done
     DONE --> IDLE
 ```
 
 The controller handles full/partial final words via `data_bytes`/`data_last`, selects p12 for
-init/final and p6 for data, inserts an extra padding block when the final block is exactly full,
+init/final and p8 for data, inserts an extra padding block when the final block is exactly full,
 and applies the AD/PT domain-separation bit.
 
 ### Permutation engine (`ascon_permutation`)
@@ -256,21 +271,21 @@ stateDiagram-v2
 ## 9. Serial Permutation Engine and Timing
 
 Rather than a full 320-bit S-box layer, the engine processes **one byte-slice of all five words
-per clock** and rotates the state by one byte each cycle (big-endian):
+per clock** and rotates the state by one byte each cycle:
 
-- **Substitution:** 8 clocks/round; round constant injected on the first slice.
+- **Substitution:** 8 clocks/round; round constant injected on the first slice (low byte of `S2`).
 - **Linear layer:** 1 clock/round (five 64-bit words in parallel).
 - After 8 slices the byte order returns to its starting position.
 
 | Operation | Rounds | Clocks/round | Approx. clocks* |
 |---|---|---|---|
 | Init / final (p12) | 12 | 9 | ~108 |
-| Data block (p6) | 6 | 9 | ~54 |
+| Data block (p8) | 8 | 9 | ~72 |
 
 \* Excludes state-load and handshake overhead; take exact figures from simulation.
 
-**Back-of-envelope throughput (unmeasured):** a 64-bit block ≈ 55–60 clocks →
-`64 × f_clk / 57`. At 10 MHz ≈ 11 Mbit/s, above the worst-case audio rate of
+**Back-of-envelope throughput (unmeasured):** a 128-bit block ≈ 75–80 clocks →
+`128 × f_clk / 78`. At 10 MHz ≈ 16 Mbit/s, above the worst-case audio rate of
 2.304 Mbit/s (48 kHz × 24-bit × 2). Real figures will be reported once measured.
 
 ---
@@ -280,7 +295,7 @@ per clock** and rotates the state by one byte each cycle (big-endian):
 | Level | Method | Status |
 |---|---|---|
 | C reference model | `c_reference/`, checked against official Ascon vectors | ✅ Done |
-| **Official NIST LWC KAT** | `tb_kat` over `sim/test_vectors/kat.mem`, regenerated from `LWC_AEAD_KAT_128_128.txt` | ✅ **1,089 / 1,089 pass** |
+| **Official NIST LWC KAT** | `tb_kat` over `sim/test_vectors/kat.mem`, regenerated from the official Ascon reference `LWC_AEAD_KAT_128_128.txt` | ✅ **1,089 / 1,089 pass** |
 | Coverage | Full 0–32 × 0–32 message/AD length grid: empty AD, empty plaintext, partial final words, AD/PT transitions | ✅ Covered |
 | RTL directed | `tb_ascon` top-level handshake/phase test | ✅ Done |
 | Hardware | Synthesis on Zybo Z7-10 (current revision) | ✅ Done |
@@ -288,7 +303,9 @@ per clock** and rotates the state by one byte each cycle (big-endian):
 | Full system | Two-board audio loopback | ⏳ Planned |
 
 The regression log is committed at `docs/kat_log.txt` (XSim console, 1,089 passed / 0 failed).
-Vector count and coverage are taken from that log, not from earlier drafts.
+Vector count and coverage are taken from that log. The KAT set is the official Ascon reference
+vectors for Ascon-AEAD128 (the SP 800-232 / ASCON-128a construction), consistent with the
+RTL parameters in §4.
 
 ### Testbenches
 
@@ -368,7 +385,7 @@ These figures predate the current revision and will be replaced once implementat
 | Literature review (Ascon, FPGA implementations) | ✅ | Aug 2026 |
 | C reference model | ✅ | Aug 2026 |
 | Ascon-AEAD128 encryption in SystemVerilog | ✅ | Oct 2026 |
-| Byte-order / IV / variant audit + fixes | ✅ | Dec 2026 |
+| Spec-conformance audit vs NIST SP 800-232 (128-bit rate, p8, IV, little-endian, domain sep, key/tag positions) | ✅ | Dec 2026 |
 | Official KAT re-run (1,089 vectors) + log committed | ✅ | Dec 2026 |
 | Synthesis, current revision | ✅ | Dec 2026 |
 | Implementation / timing / power re-run | 🔄 | Dec 2026 |
@@ -411,7 +428,7 @@ fpga-ascon-aead128-secure-audio/
 │   └── sim_1/new/                 # testbenches
 │       ├── tb_ascon.sv
 │       └── tb_ascon2.sv           # tb_kat (official KAT)
-├── sim/test_vectors/kat.mem       # regenerated official LWC KAT (1,089 vectors)
+├── sim/test_vectors/kat.mem       # official Ascon AEAD128 KAT (1,089 vectors)
 ├── c_reference/                   # C model verified against official vectors
 ├── docs/
 │   ├── kat_log.txt                # XSim regression log (1089/1089)
